@@ -9,10 +9,15 @@ const GLib = imports.gi.GLib;
 const Gst = imports.gi.Gst;
 const St = imports.gi.St;
 
-// require() re-reads these on applet reload; imports.ui.appletManager's
-// importer would keep serving the first version until Cinnamon restarts.
-const { Track } = require('./player');
-const { SOUNDS, PRESETS, DEFAULT_LEVEL } = require('./library');
+const Extension = imports.ui.extension;
+
+// Cinnamon 6.8 imports local files through the xlet's own importer and clears
+// it on applet reload. Older versions only have require(), which re-reads
+// files on reload; imports.ui.appletManager's importer would keep serving the
+// first version until Cinnamon restarts.
+const Me = Extension.getCurrentExtension ? Extension.getCurrentExtension() : null;
+const { Track } = Me ? Me.imports.player : require('./player');
+const { SOUNDS, PRESETS, DEFAULT_LEVEL } = Me ? Me.imports.library : require('./library');
 
 const UUID = 'ambient-sounds@PhillipMwaniki';
 
