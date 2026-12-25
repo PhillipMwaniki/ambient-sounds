@@ -6,7 +6,6 @@ const Main = imports.ui.main;
 const Signals = imports.signals;
 const Clutter = imports.gi.Clutter;
 const GLib = imports.gi.GLib;
-const Gst = imports.gi.Gst;
 const St = imports.gi.St;
 
 const Extension = imports.ui.extension;
@@ -16,7 +15,7 @@ const Extension = imports.ui.extension;
 // files on reload; imports.ui.appletManager's importer would keep serving the
 // first version until Cinnamon restarts.
 const Me = Extension.getCurrentExtension ? Extension.getCurrentExtension() : null;
-const { Track } = Me ? Me.imports.player : require('./player');
+const { Track, initGst } = Me ? Me.imports.player : require('./player');
 const { SOUNDS, PRESETS, DEFAULT_LEVEL } = Me ? Me.imports.library : require('./library');
 
 const UUID = 'ambient-sounds@PhillipMwaniki';
@@ -94,14 +93,13 @@ class AmbientSoundsApplet extends Applet.IconApplet {
         this.setAllowedLayout(Applet.AllowedLayout.BOTH);
         this.set_applet_icon_symbolic_name('audio-headphones-symbolic');
 
-        if (!Gst.is_initialized())
-            Gst.init(null);
-
         this.settings = new Settings.AppletSettings(this, UUID, instanceId);
         this.settings.bind('fade', 'fadeEnabled');
         this.settings.bind('resume-on-start', 'resumeOnStart');
 
         this._playing = false;
+        this._gstReady = false;
+        this._cancelGstInit = null;
         this._saveId = 0;
         this._sleepMinutes = 0;
         this._sleepEnd = 0;
@@ -124,6 +122,33 @@ class AmbientSoundsApplet extends Applet.IconApplet {
             this._setPlaying(true);
         else
             this._updateStatus();
+        this._prepareGst();
+    }
+
+    // Runs in the background; a mix asked for in the meantime starts when it
+    // is done. After a failure the next attempt to play tries again.
+    _prepareGst() {
+        if (this._gstReady || this._cancelGstInit)
+            return;
+        let finished = false;
+        const cancel = initGst(error => {
+            finished = true;
+            this._cancelGstInit = null;
+            if (!error) {
+                this._gstReady = true;
+                if (this._playing)
+                    this._sync();
+                return;
+            }
+            global.logError(`${UUID}: could not start GStreamer: ${error.message}`);
+            if (this._playing) {
+                this._playing = false;
+                this._sync();
+                Main.notifyError(_('Ambient Sounds'), `${_('Could not start GStreamer')}: ${error.message}`);
+            }
+        });
+        if (!finished)
+            this._cancelGstInit = cancel;
     }
 
     // The Side Panel's Ambient Sounds widget (sidepanel-widget/) drives the
@@ -224,6 +249,10 @@ class AmbientSoundsApplet extends Applet.IconApplet {
         this.remote.emit('destroyed');
         this.remote.disconnectAll();
         this._cancelSleepTimer();
+        if (this._cancelGstInit) {
+            this._cancelGstInit();
+            this._cancelGstInit = null;
+        }
         if (this._saveId) {
             GLib.source_remove(this._saveId);
             this._saveId = 0;
@@ -362,12 +391,16 @@ class AmbientSoundsApplet extends Applet.IconApplet {
         for (const sound of SOUNDS) {
             const track = this._tracks[sound.id];
             track.setVolume(this._volumeFor(sound.id));
-            if (this._playing && this._mix[sound.id].enabled)
-                track.play(fadeIn);
-            else
+            if (this._playing && this._mix[sound.id].enabled) {
+                if (this._gstReady)
+                    track.play(fadeIn);
+            } else {
                 track.stop(fadeOut);
+            }
         }
         this._updateStatus();
+        if (this._playing)
+            this._prepareGst();
     }
 
     // Every change, whether from the menu, the panel icon or the side panel

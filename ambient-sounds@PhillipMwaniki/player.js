@@ -2,10 +2,66 @@
 
 const Gst = imports.gi.Gst;
 const GLib = imports.gi.GLib;
+const Gio = imports.gi.Gio;
 
 const PLAY_FLAG_AUDIO = 1 << 1;
 const PLAY_FLAG_SOFT_VOLUME = 1 << 4;
 const FADE_STEP_MS = 40;
+
+// Gst.init() may rescan every plugin, and some plugins (libgstvulkan) connect
+// to the display while loading. In a Wayland session Cinnamon is the display
+// server, so scanning from here deadlocks the whole desktop at login. Let a
+// separate process refresh the plugin cache while our main loop keeps running,
+// then initialise from that cache without scanning again.
+//
+// Calls onDone(error), with null on success. Returns a function that cancels.
+var initGst = function(onDone) {
+    if (Gst.is_initialized()) {
+        onDone(null);
+        return () => {};
+    }
+
+    const cancellable = new Gio.Cancellable();
+    let proc;
+    try {
+        proc = Gio.Subprocess.new(['cjs', '-c', 'imports.gi.Gst.init(null)'],
+            Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+    } catch (e) {
+        onDone(e);
+        return () => {};
+    }
+
+    proc.wait_check_async(cancellable, (p, res) => {
+        let error = null;
+        try {
+            p.wait_check_finish(res);
+            if (!Gst.is_initialized())
+                initFromCache();
+        } catch (e) {
+            error = e;
+        }
+        if (!cancellable.is_cancelled())
+            onDone(error);
+    });
+
+    return () => {
+        cancellable.cancel();
+        proc.force_exit();
+    };
+};
+
+function initFromCache() {
+    const previous = GLib.getenv('GST_REGISTRY_UPDATE');
+    GLib.setenv('GST_REGISTRY_UPDATE', 'no', true);
+    try {
+        Gst.init(null);
+    } finally {
+        if (previous === null)
+            GLib.unsetenv('GST_REGISTRY_UPDATE');
+        else
+            GLib.setenv('GST_REGISTRY_UPDATE', previous, true);
+    }
+}
 
 var Track = class Track {
     constructor(sound, dir, onError) {
